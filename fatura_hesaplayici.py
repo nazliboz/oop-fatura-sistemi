@@ -9,6 +9,7 @@ Ardından hesaplayın:
 """
 import argparse
 import csv
+from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from decimal import Decimal, InvalidOperation
 from enum import Enum
@@ -61,18 +62,22 @@ class MotorSistemi(str, Enum):
 
 
 @dataclass
-class FaturaKalemi:
+class FaturaKalemi(ABC):
     kalemId: int
     miktar: int
     vergisizBirimFiyat: Decimal
 
+    @abstractmethod
     def kalemToplami(self) -> Decimal:
-        return Decimal(self.miktar) * self.vergisizBirimFiyat
+        raise NotImplementedError
 
 
 @dataclass
 class EkHizmetKalemi(FaturaKalemi):
     aciklama: str
+
+    def kalemToplami(self) -> Decimal:
+        return Decimal(self.miktar) * self.vergisizBirimFiyat
 
 
 @dataclass
@@ -102,6 +107,9 @@ class AracKalemi(FaturaKalemi):
     ekHizmetler: List[EkHizmetKalemi] = field(default_factory=list)
     otvSonucu: Optional[OtvSonucu] = None
     kdvSonucu: Optional[KdvSonucu] = None
+
+    def kalemToplami(self) -> Decimal:
+        return Decimal(self.miktar) * self.vergisizBirimFiyat
 
 
 @dataclass
