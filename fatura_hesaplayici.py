@@ -6,9 +6,15 @@
 Ardından hesaplayın:
     python fatura_hesaplayici.py --girdi faturalar.csv
     python fatura_hesaplayici.py --girdi faturalar.csv --detay
+    python fatura_hesaplayici.py --girdi faturalar.csv --tekrar 3
+
+Program aynı veriyle --tekrar kez (varsayılan 3) çalışır. Her çalıştırmada okuma
+ve hesaplama süreleri ayrı ölçülür; sonunda ortalama, en kısa ve en uzun süre
+yazılır ve tüm çalıştırmaların sonuçlarının aynı olduğu kontrol edilir.
 """
 import argparse
 import csv
+import time
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from decimal import Decimal, InvalidOperation
@@ -160,7 +166,8 @@ class MatrahHesaplayici:
         return netBedel + vadeFarki
 
 
-class OtvTarifesi:
+class OtvTarifesi(ABC):
+    @abstractmethod
     def oranBul(self, arac: AracKalemi, matrah: Decimal) -> Decimal:
         raise NotImplementedError
 
@@ -590,14 +597,82 @@ def faturalariOku(dosyaYolu: Path) -> List[Fatura]:
             )
         arac.ekHizmetler.append(ek)
 
-    for fatura in faturalar.values():
-        faturaDogrula(fatura)
+    # Doğrulama burada değil, faturaHesapla içinde bir kez yapılır.
     return list(faturalar.values())
 
 
 def _var_mi(row: Dict[str, Optional[str]], alan: str) -> bool:
     deger = row.get(alan)
     return deger is not None and bool(deger.strip())
+
+
+@dataclass
+class CalistirmaSonucu:
+    okumaSn: float
+    hesaplamaSn: float
+    faturaSayisi: int
+    toplamOtv: Decimal
+    toplamKdv: Decimal
+    genelToplam: Decimal
+
+    @property
+    def toplamSn(self) -> float:
+        return self.okumaSn + self.hesaplamaSn
+
+    def sonuc(self) -> Tuple[int, Decimal, Decimal, Decimal]:
+        return (self.faturaSayisi, self.toplamOtv, self.toplamKdv, self.genelToplam)
+
+
+def detayYaz(faturalar: List[Fatura]) -> None:
+    for fatura in faturalar:
+        faturaOtv = Decimal("0")
+        faturaKdv = Decimal("0")
+        faturaToplam = Decimal("0")
+        for kalem in fatura.kalemler:
+            if isinstance(kalem, AracKalemi):
+                sonuc_otv = kalem.otvSonucu
+                sonuc_kdv = kalem.kdvSonucu
+                faturaOtv += sonuc_otv.uygulanacakOtv
+                faturaKdv += sonuc_kdv.kdv
+                faturaToplam += sonuc_kdv.vergilerDahilToplam
+                print(
+                    f"  Arac kalemi {kalem.kalemId}: "
+                    f"matrah={sonuc_otv.otvMatrahi} TL, "
+                    f"OTV orani=%{sonuc_otv.otvOrani * 100}, "
+                    f"OTV={sonuc_otv.uygulanacakOtv} TL, "
+                    f"KDV={sonuc_kdv.kdv} TL, "
+                    f"toplam={sonuc_kdv.vergilerDahilToplam} TL"
+                )
+        print(
+            f"Fatura {fatura.faturaId}: OTV={faturaOtv} TL, "
+            f"KDV={faturaKdv} TL, genel toplam={faturaToplam} TL"
+        )
+
+
+def calistir(girdi: Path, detay: bool) -> CalistirmaSonucu:
+    """Dosyayı okur ve tüm faturaları hesaplar; iki aşamanın süresini ölçer.
+
+    Ayrıntılı çıktı süre ölçümünden sonra yazılır, böylece ekrana yazdırma
+    süresi ölçüme karışmaz.
+    """
+    t0 = time.perf_counter()
+    faturalar = faturalariOku(girdi)
+    t1 = time.perf_counter()
+    toplamOtv = Decimal("0")
+    toplamKdv = Decimal("0")
+    genelToplam = Decimal("0")
+    for fatura in faturalar:
+        otv, kdv, toplam = faturaHesapla(fatura)
+        toplamOtv += otv
+        toplamKdv += kdv
+        genelToplam += toplam
+    t2 = time.perf_counter()
+
+    if detay:
+        detayYaz(faturalar)
+    return CalistirmaSonucu(
+        t1 - t0, t2 - t1, len(faturalar), toplamOtv, toplamKdv, genelToplam
+    )
 
 
 def main() -> int:
@@ -608,45 +683,53 @@ def main() -> int:
     )
     parser.add_argument(
         "--detay", action="store_true",
-        help="Her araç ve her fatura için hesaplama sonucunu göster"
+        help="İlk çalıştırmada her araç ve her fatura için sonucu göster"
+    )
+    parser.add_argument(
+        "--tekrar", type=int, default=3,
+        help="Aynı veriyle kaç kez çalıştırılacağı (varsayılan 3)"
     )
     args = parser.parse_args()
+    if args.tekrar < 1:
+        parser.error("--tekrar en az 1 olmalıdır")
 
     try:
-        faturalar = faturalariOku(args.girdi)
-        toplam_otv = Decimal("0")
-        toplam_kdv = Decimal("0")
-        genel_toplam = Decimal("0")
-        for fatura in faturalar:
-            otv, kdv, toplam = faturaHesapla(fatura)
-            toplam_otv += otv
-            toplam_kdv += kdv
-            genel_toplam += toplam
-            if args.detay:
-                for kalem in fatura.kalemler:
-                    if isinstance(kalem, AracKalemi):
-                        sonuc_otv = kalem.otvSonucu
-                        sonuc_kdv = kalem.kdvSonucu
-                        print(
-                            f"  Araç kalemi {kalem.kalemId}: "
-                            f"matrah={sonuc_otv.otvMatrahi} TL, "
-                            f"ÖTV oranı=%{sonuc_otv.otvOrani * 100}, "
-                            f"ÖTV={sonuc_otv.uygulanacakOtv} TL, "
-                            f"KDV={sonuc_kdv.kdv} TL, "
-                            f"toplam={sonuc_kdv.vergilerDahilToplam} TL"
-                        )
-                print(
-                    f"Fatura {fatura.faturaId}: ÖTV={otv} TL, "
-                    f"KDV={kdv} TL, genel toplam={toplam} TL"
-                )
-        print(
-            f"{len(faturalar)} fatura hesaplandı. "
-            f"ÖTV={toplam_otv} TL, KDV={toplam_kdv} TL, "
-            f"genel toplam={genel_toplam} TL"
-        )
+        sonuclar: List[CalistirmaSonucu] = []
+        for i in range(args.tekrar):
+            sonuclar.append(calistir(args.girdi, args.detay and i == 0))
     except (OSError, csv.Error, ValueError) as exc:
         parser.exit(2, f"Hata: {exc}\n")
-    return 0
+
+    print(f"{'Calistirma':<12}{'Okuma (sn)':>12}{'Hesaplama (sn)':>16}{'Toplam (sn)':>13}")
+    for no, s in enumerate(sonuclar, start=1):
+        print(f"{no:<12}{s.okumaSn:>12.3f}{s.hesaplamaSn:>16.3f}{s.toplamSn:>13.3f}")
+    n = len(sonuclar)
+    print(
+        f"{'Ortalama':<12}"
+        f"{sum(s.okumaSn for s in sonuclar) / n:>12.3f}"
+        f"{sum(s.hesaplamaSn for s in sonuclar) / n:>16.3f}"
+        f"{sum(s.toplamSn for s in sonuclar) / n:>13.3f}"
+    )
+    print(
+        f"{'En kisa':<12}{min(s.okumaSn for s in sonuclar):>12.3f}"
+        f"{min(s.hesaplamaSn for s in sonuclar):>16.3f}"
+        f"{min(s.toplamSn for s in sonuclar):>13.3f}"
+    )
+    print(
+        f"{'En uzun':<12}{max(s.okumaSn for s in sonuclar):>12.3f}"
+        f"{max(s.hesaplamaSn for s in sonuclar):>16.3f}"
+        f"{max(s.toplamSn for s in sonuclar):>13.3f}"
+    )
+
+    ayni = all(s.sonuc() == sonuclar[0].sonuc() for s in sonuclar)
+    print(f"Sonuclar {n} calistirmada ayni: {'EVET' if ayni else 'HAYIR'}")
+    ilk = sonuclar[0]
+    print(
+        f"{ilk.faturaSayisi} fatura hesaplandi. "
+        f"OTV={ilk.toplamOtv} TL, KDV={ilk.toplamKdv} TL, "
+        f"genel toplam={ilk.genelToplam} TL"
+    )
+    return 0 if ayni else 1
 
 
 if __name__ == "__main__":

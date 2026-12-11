@@ -1,9 +1,16 @@
 // C++17 counterpart of fatura_hesaplayici.py.
 // Build: g++ -std=c++17 -O2 -Wall -Wextra -pedantic fatura_hesaplayici.cpp -o fatura_hesaplayici.exe
-// Run:   fatura_hesaplayici.exe --girdi faturalar.csv --detay
+// Run:   fatura_hesaplayici.exe --girdi faturalar.csv --detay --tekrar 3
+//
+// Visual Studio: proje ayarlarinda C++ Language Standard = ISO C++17 secilmeli.
+// Komut satirindan: cl /std:c++17 /EHsc /O2 fatura_hesaplayici.cpp
+//
+// Para ve oranlar Python'daki decimal.Decimal gibi tam ondalik tutulur
+// (128 bitlik tam sayi + ondalik basamak sayisi); yuvarlama yapilmaz.
 
 #include <algorithm>
-#include <cmath>
+#include <chrono>
+#include <cstdint>
 #include <fstream>
 #include <iomanip>
 #include <iostream>
@@ -16,16 +23,235 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <tuple>
+#include <utility>
 #include <vector>
 
-using Decimal = long double;
+// Her derleyicide (Visual Studio/MSVC, g++, clang) calisan 128 bitlik
+// isaretli tam sayi. Iki adet 64 bitlik parcada, ikiye tumleyen bicimde tutulur.
+// Tasma olursa hata firlatir; sessizce yanlis sonuc uretmez.
+class Int128 {
+public:
+    Int128() = default;
+    Int128(long long value)
+        : hi_(value < 0 ? ~0ULL : 0ULL), lo_(static_cast<std::uint64_t>(value)) {}
 
-constexpr Decimal KURUMSAL_ISKONTO_ORANI = 0.05L;
-constexpr Decimal BIREYSEL_ISKONTO_ORANI = 0.00L;
-constexpr Decimal TAKSITLI_VADE_FARKI = 0.10L;
-constexpr Decimal PESIN_VADE_FARKI = 0.00L;
-constexpr Decimal KDV_ORANI = 0.20L;
-constexpr Decimal ASGARI_MAKTU_OTV = 100000.0L;
+    bool negatif() const { return (hi_ >> 63) != 0; }
+    bool sifir() const { return hi_ == 0 && lo_ == 0; }
+
+    friend Int128 operator-(const Int128& a) {
+        Int128 r;
+        r.lo_ = ~a.lo_ + 1;
+        r.hi_ = ~a.hi_ + (r.lo_ == 0 ? 1 : 0);
+        return r;
+    }
+    friend Int128 operator+(const Int128& a, const Int128& b) {
+        Int128 r;
+        r.lo_ = a.lo_ + b.lo_;
+        r.hi_ = a.hi_ + b.hi_ + (r.lo_ < a.lo_ ? 1 : 0);
+        if (a.negatif() == b.negatif() && r.negatif() != a.negatif()) {
+            throw std::overflow_error("Sayi 128 bit sinirini asti");
+        }
+        return r;
+    }
+    friend Int128 operator-(const Int128& a, const Int128& b) { return a + (-b); }
+
+    friend Int128 operator*(const Int128& a, const Int128& b) {
+        const bool sonucNegatif = a.negatif() != b.negatif();
+        Int128 x = a.negatif() ? -a : a;
+        Int128 y = b.negatif() ? -b : b;
+        if (x.hi_ != 0 && y.hi_ != 0) {
+            throw std::overflow_error("Sayi 128 bit sinirini asti");
+        }
+        if (x.hi_ != 0) std::swap(x, y);  // artik x.hi_ == 0
+        std::uint64_t ustKisim = 0;
+        Int128 r;
+        carp64(x.lo_, y.lo_, r.hi_, r.lo_);
+        std::uint64_t carpimAlt = 0;
+        carp64(x.lo_, y.hi_, ustKisim, carpimAlt);
+        const std::uint64_t yeniHi = r.hi_ + carpimAlt;
+        if (ustKisim != 0 || yeniHi < r.hi_ || (yeniHi >> 63) != 0) {
+            throw std::overflow_error("Sayi 128 bit sinirini asti");
+        }
+        r.hi_ = yeniHi;
+        return sonucNegatif ? -r : r;
+    }
+
+    friend bool operator<(const Int128& a, const Int128& b) {
+        const auto ah = static_cast<std::int64_t>(a.hi_);
+        const auto bh = static_cast<std::int64_t>(b.hi_);
+        return ah != bh ? ah < bh : a.lo_ < b.lo_;
+    }
+    friend bool operator==(const Int128& a, const Int128& b) {
+        return a.hi_ == b.hi_ && a.lo_ == b.lo_;
+    }
+
+    // Mutlak degerin onluk yazimi.
+    std::string mutlakRakamlar() const {
+        Int128 x = negatif() ? -*this : *this;
+        std::uint64_t hi = x.hi_, lo = x.lo_;
+        std::string rakamlar;
+        do {
+            // 128 bitlik sayiyi 10'a bol; 32 bitlik parcalarla, tasmadan.
+            std::uint64_t kalan = hi % 10;
+            hi /= 10;
+            const std::uint64_t ust = (kalan << 32) | (lo >> 32);
+            const std::uint64_t ustBolum = ust / 10;
+            kalan = ust % 10;
+            const std::uint64_t alt = (kalan << 32) | (lo & 0xFFFFFFFFULL);
+            const std::uint64_t altBolum = alt / 10;
+            kalan = alt % 10;
+            lo = (ustBolum << 32) | altBolum;
+            rakamlar.push_back(static_cast<char>('0' + kalan));
+        } while (hi != 0 || lo != 0);
+        std::reverse(rakamlar.begin(), rakamlar.end());
+        return rakamlar;
+    }
+
+private:
+    // 64 x 64 -> 128 bit carpim, 32 bitlik parcalarla.
+    static void carp64(std::uint64_t a, std::uint64_t b,
+                       std::uint64_t& hi, std::uint64_t& lo) {
+        const std::uint64_t aL = a & 0xFFFFFFFFULL, aH = a >> 32;
+        const std::uint64_t bL = b & 0xFFFFFFFFULL, bH = b >> 32;
+        const std::uint64_t ll = aL * bL, lh = aL * bH, hl = aH * bL, hh = aH * bH;
+        const std::uint64_t orta = (ll >> 32) + (lh & 0xFFFFFFFFULL) + (hl & 0xFFFFFFFFULL);
+        lo = (orta << 32) | (ll & 0xFFFFFFFFULL);
+        hi = hh + (lh >> 32) + (hl >> 32) + (orta >> 32);
+    }
+
+    std::uint64_t hi_ = 0;
+    std::uint64_t lo_ = 0;
+};
+
+// Tam ondalik sayi: deger = mantis / 10^basamak.
+// Python decimal.Decimal ile ayni kurallar: toplamada basamak sayisi buyuk
+// olan alinir, carpmada basamak sayilari toplanir, yuvarlama yapilmaz.
+class Decimal {
+public:
+    Decimal() = default;
+    Decimal(long long value) : mantis_(value), basamak_(0) {}
+
+    static Decimal parse(const std::string& text) {
+        if (text.empty()) throw std::runtime_error("bos sayi");
+        std::size_t i = 0;
+        bool negatif = false;
+        if (text[i] == '+' || text[i] == '-') {
+            negatif = text[i] == '-';
+            ++i;
+        }
+        Int128 mantis = 0;
+        int basamak = 0;
+        int rakamSayisi = 0;
+        bool nokta = false;
+        for (; i < text.size(); ++i) {
+            const char ch = text[i];
+            if (ch == '.' && !nokta) {
+                nokta = true;
+            } else if (ch >= '0' && ch <= '9') {
+                if (++rakamSayisi > 36) throw std::runtime_error("sayi cok uzun");
+                mantis = mantis * Int128(10) + Int128(ch - '0');
+                if (nokta) ++basamak;
+            } else {
+                throw std::runtime_error("gecersiz sayi");
+            }
+        }
+        if (rakamSayisi == 0) throw std::runtime_error("gecersiz sayi");
+        Decimal d;
+        d.mantis_ = negatif ? -mantis : mantis;
+        d.basamak_ = basamak;
+        return d;
+    }
+
+    friend Decimal operator+(const Decimal& a, const Decimal& b) {
+        const int s = std::max(a.basamak_, b.basamak_);
+        Decimal r;
+        r.mantis_ = a.olcekle(s) + b.olcekle(s);
+        r.basamak_ = s;
+        return r;
+    }
+    friend Decimal operator-(const Decimal& a, const Decimal& b) {
+        const int s = std::max(a.basamak_, b.basamak_);
+        Decimal r;
+        r.mantis_ = a.olcekle(s) - b.olcekle(s);
+        r.basamak_ = s;
+        return r;
+    }
+    friend Decimal operator*(const Decimal& a, const Decimal& b) {
+        Decimal r;
+        r.mantis_ = a.mantis_ * b.mantis_;
+        r.basamak_ = a.basamak_ + b.basamak_;
+        return r;
+    }
+    Decimal& operator+=(const Decimal& other) { return *this = *this + other; }
+
+    friend bool operator<(const Decimal& a, const Decimal& b) {
+        const int s = std::max(a.basamak_, b.basamak_);
+        return a.olcekle(s) < b.olcekle(s);
+    }
+    friend bool operator>(const Decimal& a, const Decimal& b) { return b < a; }
+    friend bool operator<=(const Decimal& a, const Decimal& b) { return !(b < a); }
+    friend bool operator>=(const Decimal& a, const Decimal& b) { return !(a < b); }
+    friend bool operator==(const Decimal& a, const Decimal& b) {
+        return !(a < b) && !(b < a);
+    }
+    friend bool operator!=(const Decimal& a, const Decimal& b) { return !(a == b); }
+
+    // Python str(Decimal) ile ayni yazim: tum ondalik basamaklar korunur.
+    std::string metin() const {
+        std::string rakamlar = mantis_.mutlakRakamlar();
+        if (static_cast<int>(rakamlar.size()) <= basamak_) {
+            rakamlar.insert(0, static_cast<std::size_t>(basamak_ + 1) - rakamlar.size(), '0');
+        }
+        if (basamak_ > 0) {
+            rakamlar.insert(rakamlar.end() - basamak_, '.');
+        }
+        return (mantis_.negatif() ? "-" : "") + rakamlar;
+    }
+    friend std::ostream& operator<<(std::ostream& out, const Decimal& d) {
+        return out << d.metin();
+    }
+
+private:
+    Int128 olcekle(int hedefBasamak) const {
+        static const std::vector<Int128> ONUN_KUVVETLERI = [] {
+            std::vector<Int128> kuvvetler(38, Int128(1));
+            for (std::size_t i = 1; i < kuvvetler.size(); ++i) {
+                kuvvetler[i] = kuvvetler[i - 1] * Int128(10);
+            }
+            return kuvvetler;
+        }();
+        return mantis_ * ONUN_KUVVETLERI.at(
+            static_cast<std::size_t>(hedefBasamak - basamak_));
+    }
+
+    Int128 mantis_ = 0;
+    int basamak_ = 0;
+};
+
+Decimal D(const char* text) { return Decimal::parse(text); }
+
+const Decimal KURUMSAL_ISKONTO_ORANI = D("0.05");
+const Decimal BIREYSEL_ISKONTO_ORANI = D("0.00");
+const Decimal TAKSITLI_VADE_FARKI = D("0.10");
+const Decimal PESIN_VADE_FARKI = D("0.00");
+const Decimal KDV_ORANI = D("0.20");
+const Decimal ASGARI_MAKTU_OTV = D("100000");
+const Decimal SIFIR = D("0");
+const Decimal BIR = D("1");
+
+// Tarife sinirlari ve oranlari (her cagrida yeniden olusturulmamasi icin).
+const Decimal TL_650_BIN = D("650000"), TL_850_BIN = D("850000"),
+              TL_900_BIN = D("900000"), TL_1_1_MILYON = D("1100000"),
+              TL_1_25_MILYON = D("1250000"), TL_1_35_MILYON = D("1350000"),
+              TL_1_65_MILYON = D("1650000");
+const Decimal KW_50 = D("50"), KW_100 = D("100"), KW_160 = D("160");
+const Decimal CO2_25 = D("25");
+const Decimal ORAN_025 = D("0.25"), ORAN_045 = D("0.45"), ORAN_055 = D("0.55"),
+              ORAN_065 = D("0.65"), ORAN_070 = D("0.70"), ORAN_075 = D("0.75"),
+              ORAN_080 = D("0.80"), ORAN_085 = D("0.85"), ORAN_090 = D("0.90"),
+              ORAN_100 = D("1.00"), ORAN_150 = D("1.50"), ORAN_170 = D("1.70"),
+              ORAN_220 = D("2.20");
 
 enum class MusteriTuru { BIREYSEL, KURUMSAL };
 enum class OdemeTuru { PESIN, TAKSITLI };
@@ -74,7 +300,7 @@ public:
           aciklama(std::move(aciklama)) {}
 
     Decimal kalemToplami() const override {
-        return static_cast<Decimal>(miktar) * vergisizBirimFiyat;
+        return Decimal(miktar) * vergisizBirimFiyat;
     }
 };
 
@@ -100,7 +326,7 @@ public:
           motorSistemi(motorSistemi) {}
 
     Decimal kalemToplami() const override {
-        return static_cast<Decimal>(miktar) * vergisizBirimFiyat;
+        return Decimal(miktar) * vergisizBirimFiyat;
     }
 };
 
@@ -149,7 +375,7 @@ public:
     }
 
     Decimal netBedelHesapla(Decimal brutBedel, Decimal iskontoOrani) const {
-        return brutBedel * (1.0L - iskontoOrani);
+        return brutBedel * (BIR - iskontoOrani);
     }
 
     Decimal vadeFarkiHesapla(Decimal netBedel, OdemeTuru odemeTuru) const {
@@ -178,21 +404,21 @@ public:
         }
         const int cc = *arac.motorSilindirHacmiCc;
         if (cc <= 1400) {
-            if (matrah <= 650000.0L) return 0.70L;
-            if (matrah <= 900000.0L) return 0.75L;
-            if (matrah <= 1100000.0L) return 0.80L;
-            return 0.90L;
+            if (matrah <= TL_650_BIN) return ORAN_070;
+            if (matrah <= TL_900_BIN) return ORAN_075;
+            if (matrah <= TL_1_1_MILYON) return ORAN_080;
+            return ORAN_090;
         }
         if (cc <= 1600) {
-            if (matrah <= 850000.0L) return 0.75L;
-            if (matrah <= 1100000.0L) return 0.80L;
-            if (matrah <= 1650000.0L) return 0.90L;
-            return 1.00L;
+            if (matrah <= TL_850_BIN) return ORAN_075;
+            if (matrah <= TL_1_1_MILYON) return ORAN_080;
+            if (matrah <= TL_1_65_MILYON) return ORAN_090;
+            return ORAN_100;
         }
         if (cc <= 2000) {
-            return matrah <= 1650000.0L ? 1.50L : 1.70L;
+            return matrah <= TL_1_65_MILYON ? ORAN_150 : ORAN_170;
         }
-        return 2.20L;
+        return ORAN_220;
     }
 };
 
@@ -203,9 +429,9 @@ public:
             throw std::invalid_argument("Silindir hacmi eksik");
         }
         if (*arac.motorSilindirHacmiCc <= 1800) {
-            return matrah <= 1250000.0L ? 0.70L : 0.80L;
+            return matrah <= TL_1_25_MILYON ? ORAN_070 : ORAN_080;
         }
-        return matrah <= 1650000.0L ? 1.50L : 1.70L;
+        return matrah <= TL_1_65_MILYON ? ORAN_150 : ORAN_170;
     }
 };
 
@@ -216,9 +442,9 @@ public:
             throw std::invalid_argument("Silindir hacmi eksik");
         }
         if (*arac.motorSilindirHacmiCc <= 1600) {
-            return matrah <= 1350000.0L ? 0.45L : 0.75L;
+            return matrah <= TL_1_35_MILYON ? ORAN_045 : ORAN_075;
         }
-        return 0.85L;
+        return ORAN_085;
     }
 };
 
@@ -228,10 +454,10 @@ public:
         if (!arac.elektrikMotorGucuKw) {
             throw std::invalid_argument("Elektrik motor gucu eksik");
         }
-        if (*arac.elektrikMotorGucuKw <= 160.0L) {
-            return matrah <= 1650000.0L ? 0.25L : 0.55L;
+        if (*arac.elektrikMotorGucuKw <= KW_160) {
+            return matrah <= TL_1_65_MILYON ? ORAN_025 : ORAN_055;
         }
-        return matrah <= 1650000.0L ? 0.65L : 0.75L;
+        return matrah <= TL_1_65_MILYON ? ORAN_065 : ORAN_075;
     }
 };
 
@@ -253,20 +479,20 @@ public:
 
         if (arac.motorSistemi == MotorSistemi::PHEV) {
             const bool ozelPhev =
-                arac.co2EmisyonuGKm && *arac.co2EmisyonuGKm < 25.0L &&
+                arac.co2EmisyonuGKm && *arac.co2EmisyonuGKm < CO2_25 &&
                 arac.elektrikliMenzilKm && *arac.elektrikliMenzilKm >= 70;
             if (ozelPhev && cc) {
-                if (*cc <= 1600 || (*cc <= 1800 && matrah <= 1350000.0L)) {
+                if (*cc <= 1600 || (*cc <= 1800 && matrah <= TL_1_35_MILYON)) {
                     return std::make_unique<SarjEdilebilirHibritTarife>();
                 }
             }
         }
 
         if (cc && kw) {
-            if (*cc > 1600 && *cc <= 1800 && *kw > 50.0L) {
+            if (*cc > 1600 && *cc <= 1800 && *kw > KW_50) {
                 return std::make_unique<HibritTarife>();
             }
-            if (*cc > 2000 && *cc <= 2500 && *kw > 100.0L) {
+            if (*cc > 2000 && *cc <= 2500 && *kw > KW_100) {
                 return std::make_unique<HibritTarife>();
             }
         }
@@ -278,7 +504,8 @@ class OtvHesaplayici {
 public:
     OtvSonucu otvHesapla(Decimal matrah, Decimal oran) const {
         const Decimal nispiOtv = matrah * oran;
-        const Decimal uygulanacakOtv = std::max(nispiOtv, ASGARI_MAKTU_OTV);
+        const Decimal uygulanacakOtv =
+            nispiOtv < ASGARI_MAKTU_OTV ? ASGARI_MAKTU_OTV : nispiOtv;
         return {matrah, oran, nispiOtv, uygulanacakOtv};
     }
 };
@@ -293,9 +520,9 @@ public:
 };
 
 struct FaturaToplami {
-    Decimal toplamOtv = 0.0L;
-    Decimal toplamKdv = 0.0L;
-    Decimal genelToplam = 0.0L;
+    Decimal toplamOtv = SIFIR;
+    Decimal toplamKdv = SIFIR;
+    Decimal genelToplam = SIFIR;
 };
 
 struct EkHizmetBaglantisi {
@@ -459,17 +686,11 @@ Decimal ondalikOku(const std::string& text, const std::string& fieldName) {
     if (value.empty()) {
         throw std::runtime_error("'" + fieldName + "' bos olamaz");
     }
-    std::size_t used = 0;
-    Decimal parsed = 0.0L;
     try {
-        parsed = std::stold(value, &used);
+        return Decimal::parse(value);
     } catch (const std::exception&) {
         throw std::runtime_error("'" + fieldName + "' sayi olmali");
     }
-    if (used != value.size() || !std::isfinite(parsed)) {
-        throw std::runtime_error("'" + fieldName + "' sonlu bir sayi olmali");
-    }
-    return parsed;
 }
 
 std::optional<Decimal> istegeBagliOndalikOku(
@@ -507,7 +728,7 @@ void aracDogrula(const AracKalemi& arac) {
             ": Her arac ayri kalem olmali (miktar 1)"
         );
     }
-    if (arac.vergisizBirimFiyat < 0.0L) {
+    if (arac.vergisizBirimFiyat < SIFIR) {
         throw std::runtime_error("Arac birim fiyati negatif olamaz");
     }
 
@@ -528,7 +749,7 @@ void aracDogrula(const AracKalemi& arac) {
     const bool hasElectricMotor = system == MotorSistemi::HEV ||
         system == MotorSistemi::PHEV || system == MotorSistemi::BEV;
     if (hasElectricMotor) {
-        if (!arac.elektrikMotorGucuKw || *arac.elektrikMotorGucuKw <= 0.0L) {
+        if (!arac.elektrikMotorGucuKw || *arac.elektrikMotorGucuKw <= SIFIR) {
             throw std::runtime_error(
                 "kalemId=" + std::to_string(arac.kalemId) +
                 ": Elektrik motor gucu pozitif ve zorunlu"
@@ -544,7 +765,7 @@ void aracDogrula(const AracKalemi& arac) {
                 "PHEV icin CO2 emisyonu ve elektrikli menzil zorunlu"
             );
         }
-        if (*arac.co2EmisyonuGKm < 0.0L || *arac.elektrikliMenzilKm < 0) {
+        if (*arac.co2EmisyonuGKm < SIFIR || *arac.elektrikliMenzilKm < 0) {
             throw std::runtime_error("PHEV teknik degerleri negatif olamaz");
         }
     } else if (arac.co2EmisyonuGKm || arac.elektrikliMenzilKm) {
@@ -552,7 +773,7 @@ void aracDogrula(const AracKalemi& arac) {
     }
 
     for (const auto& ek : arac.ekHizmetler) {
-        if (ek->miktar <= 0 || ek->vergisizBirimFiyat < 0.0L) {
+        if (ek->miktar <= 0 || ek->vergisizBirimFiyat < SIFIR) {
             throw std::runtime_error(
                 "Ek hizmet miktari pozitif, birim fiyati negatif olmamali"
             );
@@ -565,7 +786,7 @@ void faturaDogrula(const Fatura& fatura) {
     std::set<int> bagliEkler;
     int aracSayisi = 0;
 
-    if (fatura.ekIskontoOrani < 0.0L || fatura.ekIskontoOrani > 1.0L) {
+    if (fatura.ekIskontoOrani < SIFIR || fatura.ekIskontoOrani > BIR) {
         throw std::runtime_error(
             "faturaId=" + std::to_string(fatura.faturaId) +
             ": Ek iskonto 0 ile 1 arasinda olmali"
@@ -575,7 +796,7 @@ void faturaDogrula(const Fatura& fatura) {
         fatura.musteriTuru == MusteriTuru::KURUMSAL
             ? KURUMSAL_ISKONTO_ORANI
             : BIREYSEL_ISKONTO_ORANI;
-    if (musteriIskontosu + fatura.ekIskontoOrani > 1.0L) {
+    if (musteriIskontosu + fatura.ekIskontoOrani > BIR) {
         throw std::runtime_error(
             "faturaId=" + std::to_string(fatura.faturaId) +
             ": Toplam iskonto yuzde 100'u asamaz"
@@ -712,7 +933,7 @@ std::vector<Fatura> faturalariOku(const std::string& filePath) {
             if (faturaId <= 0 || kalemId <= 0 || miktar <= 0) {
                 throw std::runtime_error("ID ve miktar pozitif olmali");
             }
-            if (birimFiyat < 0.0L) {
+            if (birimFiyat < SIFIR) {
                 throw std::runtime_error("Birim fiyat negatif olamaz");
             }
             const auto types = std::make_pair(musteri, odeme);
@@ -840,19 +1061,93 @@ std::vector<Fatura> faturalariOku(const std::string& filePath) {
         car->second->ekHizmetler.push_back(link.ek);
     }
 
+    // Dogrulama burada degil, faturaHesapla icinde bir kez yapilir.
     std::vector<Fatura> result;
     result.reserve(faturalar.size());
     for (auto& pair : faturalar) {
-        faturaDogrula(pair.second);
         result.push_back(std::move(pair.second));
     }
     return result;
+}
+
+struct CalistirmaSonucu {
+    double okumaSn = 0.0;
+    double hesaplamaSn = 0.0;
+    std::size_t faturaSayisi = 0;
+    FaturaToplami toplam;
+
+    double toplamSn() const { return okumaSn + hesaplamaSn; }
+    bool ayniSonuc(const CalistirmaSonucu& other) const {
+        return faturaSayisi == other.faturaSayisi &&
+            toplam.toplamOtv == other.toplam.toplamOtv &&
+            toplam.toplamKdv == other.toplam.toplamKdv &&
+            toplam.genelToplam == other.toplam.genelToplam;
+    }
+};
+
+void detayYaz(const std::vector<Fatura>& faturalar) {
+    for (const auto& fatura : faturalar) {
+        FaturaToplami totals;
+        for (const auto& item : fatura.kalemler) {
+            const auto arac = std::dynamic_pointer_cast<AracKalemi>(item);
+            if (!arac) continue;
+            totals.toplamOtv += arac->otvSonucu->uygulanacakOtv;
+            totals.toplamKdv += arac->kdvSonucu->kdv;
+            totals.genelToplam += arac->kdvSonucu->vergilerDahilToplam;
+            std::cout
+                << "  Arac kalemi " << arac->kalemId
+                << ": matrah=" << arac->otvSonucu->otvMatrahi
+                << " TL, OTV orani=%"
+                << arac->otvSonucu->otvOrani * Decimal(100)
+                << ", OTV=" << arac->otvSonucu->uygulanacakOtv
+                << " TL, KDV=" << arac->kdvSonucu->kdv
+                << " TL, toplam="
+                << arac->kdvSonucu->vergilerDahilToplam << " TL\n";
+        }
+        std::cout
+            << "Fatura " << fatura.faturaId
+            << ": OTV=" << totals.toplamOtv
+            << " TL, KDV=" << totals.toplamKdv
+            << " TL, genel toplam=" << totals.genelToplam << " TL\n";
+    }
+}
+
+// Dosyayi okur ve tum faturalari hesaplar; iki asamanin suresini olcer.
+// Ayrintili cikti sure olcumunden sonra yazilir, olcume karismaz.
+CalistirmaSonucu calistir(const std::string& inputPath, bool detay) {
+    using Saat = std::chrono::steady_clock;
+    const auto t0 = Saat::now();
+    auto faturalar = faturalariOku(inputPath);
+    const auto t1 = Saat::now();
+    FaturaToplami genel;
+    for (auto& fatura : faturalar) {
+        const FaturaToplami totals = faturaHesapla(fatura);
+        genel.toplamOtv += totals.toplamOtv;
+        genel.toplamKdv += totals.toplamKdv;
+        genel.genelToplam += totals.genelToplam;
+    }
+    const auto t2 = Saat::now();
+
+    if (detay) detayYaz(faturalar);
+    CalistirmaSonucu sonuc;
+    sonuc.okumaSn = std::chrono::duration<double>(t1 - t0).count();
+    sonuc.hesaplamaSn = std::chrono::duration<double>(t2 - t1).count();
+    sonuc.faturaSayisi = faturalar.size();
+    sonuc.toplam = genel;
+    return sonuc;
+}
+
+void satirYaz(const std::string& etiket, double okuma, double hesaplama, double toplam) {
+    std::cout << std::left << std::setw(12) << etiket << std::right
+              << std::setw(12) << okuma << std::setw(16) << hesaplama
+              << std::setw(13) << toplam << '\n';
 }
 
 int main(int argc, char* argv[]) {
     std::locale::global(std::locale::classic());
     std::string inputPath = "faturalar.csv";
     bool detay = false;
+    int tekrar = 3;
 
     for (int i = 1; i < argc; ++i) {
         const std::string argument = argv[i];
@@ -864,10 +1159,25 @@ int main(int argc, char* argv[]) {
             inputPath = argv[++i];
         } else if (argument == "--detay") {
             detay = true;
+        } else if (argument == "--tekrar") {
+            if (i + 1 >= argc) {
+                std::cerr << "Hata: --tekrar icin sayi gerekli\n";
+                return 2;
+            }
+            try {
+                tekrar = tamsayiOku(argv[++i], "--tekrar");
+            } catch (const std::exception& error) {
+                std::cerr << "Hata: " << error.what() << '\n';
+                return 2;
+            }
+            if (tekrar < 1) {
+                std::cerr << "Hata: --tekrar en az 1 olmalidir\n";
+                return 2;
+            }
         } else if (argument == "--yardim" || argument == "--help") {
             std::cout
                 << "Kullanim: fatura_hesaplayici.exe "
-                   "[--girdi faturalar.csv] [--detay]\n";
+                   "[--girdi faturalar.csv] [--detay] [--tekrar 3]\n";
             return 0;
         } else {
             std::cerr << "Hata: Bilinmeyen secenek: " << argument << '\n';
@@ -875,44 +1185,49 @@ int main(int argc, char* argv[]) {
         }
     }
 
+    std::vector<CalistirmaSonucu> sonuclar;
     try {
-        auto faturalar = faturalariOku(inputPath);
-        FaturaToplami genel;
-        std::cout << std::fixed << std::setprecision(2);
-        for (auto& fatura : faturalar) {
-            const FaturaToplami totals = faturaHesapla(fatura);
-            genel.toplamOtv += totals.toplamOtv;
-            genel.toplamKdv += totals.toplamKdv;
-            genel.genelToplam += totals.genelToplam;
-
-            if (detay) {
-                for (const auto& item : fatura.kalemler) {
-                    const auto arac = std::dynamic_pointer_cast<AracKalemi>(item);
-                    if (!arac) continue;
-                    std::cout
-                        << "  Arac kalemi " << arac->kalemId
-                        << ": matrah=" << arac->otvSonucu->otvMatrahi
-                        << " TL, OTV orani=%"
-                        << arac->otvSonucu->otvOrani * 100.0L
-                        << ", OTV=" << arac->otvSonucu->uygulanacakOtv
-                        << " TL, KDV=" << arac->kdvSonucu->kdv
-                        << " TL, toplam="
-                        << arac->kdvSonucu->vergilerDahilToplam << " TL\n";
-                }
-                std::cout
-                    << "Fatura " << fatura.faturaId
-                    << ": OTV=" << totals.toplamOtv
-                    << " TL, KDV=" << totals.toplamKdv
-                    << " TL, genel toplam=" << totals.genelToplam << " TL\n";
-            }
+        for (int i = 0; i < tekrar; ++i) {
+            sonuclar.push_back(calistir(inputPath, detay && i == 0));
         }
-        std::cout
-            << faturalar.size() << " fatura hesaplandi. OTV="
-            << genel.toplamOtv << " TL, KDV=" << genel.toplamKdv
-            << " TL, genel toplam=" << genel.genelToplam << " TL\n";
     } catch (const std::exception& error) {
         std::cerr << "Hata: " << error.what() << '\n';
         return 2;
     }
-    return 0;
+
+    std::cout << std::fixed << std::setprecision(3);
+    std::cout << std::left << std::setw(12) << "Calistirma" << std::right
+              << std::setw(12) << "Okuma (sn)" << std::setw(16) << "Hesaplama (sn)"
+              << std::setw(13) << "Toplam (sn)" << '\n';
+    double okuma = 0, hesaplama = 0, toplam = 0;
+    double minOkuma = sonuclar[0].okumaSn, minHesaplama = sonuclar[0].hesaplamaSn,
+           minToplam = sonuclar[0].toplamSn();
+    double maxOkuma = minOkuma, maxHesaplama = minHesaplama, maxToplam = minToplam;
+    for (std::size_t i = 0; i < sonuclar.size(); ++i) {
+        const auto& s = sonuclar[i];
+        satirYaz(std::to_string(i + 1), s.okumaSn, s.hesaplamaSn, s.toplamSn());
+        okuma += s.okumaSn;
+        hesaplama += s.hesaplamaSn;
+        toplam += s.toplamSn();
+        minOkuma = std::min(minOkuma, s.okumaSn);
+        minHesaplama = std::min(minHesaplama, s.hesaplamaSn);
+        minToplam = std::min(minToplam, s.toplamSn());
+        maxOkuma = std::max(maxOkuma, s.okumaSn);
+        maxHesaplama = std::max(maxHesaplama, s.hesaplamaSn);
+        maxToplam = std::max(maxToplam, s.toplamSn());
+    }
+    const double n = static_cast<double>(sonuclar.size());
+    satirYaz("Ortalama", okuma / n, hesaplama / n, toplam / n);
+    satirYaz("En kisa", minOkuma, minHesaplama, minToplam);
+    satirYaz("En uzun", maxOkuma, maxHesaplama, maxToplam);
+
+    bool ayni = true;
+    for (const auto& s : sonuclar) ayni = ayni && s.ayniSonuc(sonuclar[0]);
+    std::cout << "Sonuclar " << sonuclar.size() << " calistirmada ayni: "
+              << (ayni ? "EVET" : "HAYIR") << '\n';
+    const auto& ilk = sonuclar[0];
+    std::cout << ilk.faturaSayisi << " fatura hesaplandi. OTV="
+              << ilk.toplam.toplamOtv << " TL, KDV=" << ilk.toplam.toplamKdv
+              << " TL, genel toplam=" << ilk.toplam.genelToplam << " TL\n";
+    return ayni ? 0 : 1;
 }
